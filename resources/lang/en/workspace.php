@@ -1,7 +1,6 @@
 <?php
 
 return [
-    'switch_project' => 'Switch project',
     'nav' => [
         'workspace' => 'Runs',
         'files' => 'File explorer',

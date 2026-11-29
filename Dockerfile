@@ -28,7 +28,8 @@ COPY database ./database
 COPY resources ./resources
 COPY routes ./routes
 RUN mkdir -p bootstrap/cache storage/framework/views \
-    && composer dump-autoload --no-dev --optimize --no-interaction
+    && composer dump-autoload --no-dev --optimize --no-interaction \
+    && php -r 'require "vendor/autoload.php"; exit(\Composer\Semver\Semver::satisfies("1.0.0", "<2.0.0") ? 0 : 1);'
 
 FROM node:24-bookworm-slim AS assets
 WORKDIR /var/www/html

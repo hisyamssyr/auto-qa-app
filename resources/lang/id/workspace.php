@@ -1,7 +1,6 @@
 <?php
 
 return [
-    'switch_project' => 'Ganti proyek',
     'nav' => [
         'workspace' => 'Pengujian',
         'files' => 'Penjelajah berkas',

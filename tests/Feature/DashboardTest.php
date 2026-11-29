@@ -49,6 +49,21 @@ class DashboardTest extends TestCase
         $response->assertOk()->assertSee('Visible project')->assertDontSee('Another operator private project');
     }
 
+    public function test_project_dropdown_can_open_runs_from_project_management(): void
+    {
+        $user = User::factory()->create();
+        Project::factory()->for($user)->create(['name' => 'First project']);
+        $selected = Project::factory()->for($user)->create(['name' => 'Selected project']);
+
+        Livewire::actingAs($user)->test(Dashboard::class)
+            ->call('newProject')->assertSet('showingProjectForm', true)
+            ->call('manageProjects')->assertSet('panel', 'projects')->assertSet('showingProjectForm', false)
+            ->call('switchProject', $selected->id)
+            ->assertSet('selectedProjectId', $selected->id)
+            ->assertSet('panel', 'workspace')
+            ->assertSee('Selected project');
+    }
+
     public function test_saving_local_project_records_owner_and_explicit_repair_policy_without_test_instructions(): void
     {
         $operator = User::factory()->create();

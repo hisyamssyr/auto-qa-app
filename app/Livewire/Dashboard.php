@@ -122,9 +122,15 @@ class Dashboard extends Component
     {
         $panel = $this->panel;
         $this->selectProject($id);
-        if (in_array($panel, ['projects', 'rules', ...RepositoryWorkspace::SECTIONS], true)) {
+        if (in_array($panel, ['rules', ...RepositoryWorkspace::SECTIONS], true)) {
             $this->setPanel($panel);
         }
+    }
+
+    public function manageProjects(): void
+    {
+        $this->closeProjectForm();
+        $this->setPanel('projects');
     }
 
     public function newProject(): void

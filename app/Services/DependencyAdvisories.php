@@ -58,6 +58,7 @@ class DependencyAdvisories
 
                 if ($list === []) {
                     $checked++;
+
                     continue;
                 }
 
@@ -102,6 +103,7 @@ class DependencyAdvisories
                 || ! $this->isRelease($version) || in_array($package['dist']['type'] ?? null, ['path', 'file'], true)
                 || ($package['type'] ?? null) === 'project') {
                 $skipped++;
+
                 continue;
             }
             $packages[$name.'@'.$version] = ['name' => $name, 'version' => $version];
@@ -129,6 +131,7 @@ class DependencyAdvisories
                 || ! $this->isRelease($version) || ! is_string($resolved) || ($package['link'] ?? false)
                 || ($package['name'] ?? $match[1]) !== $match[1] || ! $this->publicNpmDist($resolved, $match[1], $version)) {
                 $skipped++;
+
                 continue;
             }
             $packages[$match[1].'@'.$version] = ['name' => $match[1], 'version' => $version];
@@ -151,6 +154,10 @@ class DependencyAdvisories
     /** @param list<array{name: string, version: string}> $packages */
     private function packagistAdvisories(array $packages): array
     {
+        if (! class_exists(Semver::class)) {
+            throw new RuntimeException('The Composer version matcher is unavailable.');
+        }
+
         $response = $this->request(12)->withOptions(['stream' => true])->get(self::PACKAGIST, ['updatedSince' => 1]);
         $records = $this->json($response, 6_500_000)['advisories'] ?? null;
         if (! is_array($records)) {
@@ -160,12 +167,13 @@ class DependencyAdvisories
         $findings = [];
         $partial = false;
         foreach ($packages as $package) {
-            foreach ($records[$package['name']] ?? [] as $record) {
+            foreach ($this->advisoryList($records[$package['name']] ?? [], $partial) as $record) {
                 $constraint = $record['affectedVersions'] ?? null;
                 $id = $record['advisoryId'] ?? null;
                 if (! is_string($constraint) || strlen($constraint) > 1000 || ! is_string($id)
                     || preg_match('/\APKSA-[a-z0-9-]{8,24}\z/D', $id) !== 1) {
                     $partial = true;
+
                     continue;
                 }
                 try {
@@ -174,6 +182,7 @@ class DependencyAdvisories
                     }
                 } catch (InvalidArgumentException) {
                     $partial = true;
+
                     continue;
                 }
                 $fixed = [];
@@ -207,14 +216,23 @@ class DependencyAdvisories
         $matches = [];
         $partial = false;
         foreach ($results as $index => $result) {
+            if (! is_array($result)) {
+                $partial = true;
+
+                continue;
+            }
             $partial = $partial || isset($result['next_page_token']);
-            foreach ($result['vulns'] ?? [] as $item) {
+            foreach ($this->advisoryList($result['vulns'] ?? [], $partial) as $item) {
                 $id = $item['id'] ?? null;
                 if (! is_string($id) || preg_match('/\A[A-Za-z0-9][A-Za-z0-9-]{1,59}\z/D', $id) !== 1) {
                     $partial = true;
+
                     continue;
                 }
                 $matches[] = ['id' => $id, 'package' => $packages[$index]];
+                if (count($matches) > self::MAX_FINDINGS) {
+                    break 2;
+                }
             }
         }
 
@@ -233,7 +251,7 @@ class DependencyAdvisories
             $aliases = is_array($record['aliases'] ?? null) ? $record['aliases'] : [];
             $findings[] = $this->finding('npm', $package, $id, [$id, ...$aliases],
                 'https://osv.dev/vulnerability/'.$id, $this->severity($record['database_specific']['severity'] ?? null),
-                $this->osvFixedVersions($record, $package));
+                $this->osvFixedVersions($record, $package, $partial));
         }
 
         return ['findings' => $findings, 'partial' => $partial];
@@ -267,18 +285,33 @@ class DependencyAdvisories
     }
 
     /** @param array{name: string, version: string} $package */
-    private function osvFixedVersions(array $record, array $package): array
+    private function osvFixedVersions(array $record, array $package, bool &$partial): array
     {
         $versions = [];
-        foreach ($record['affected'] ?? [] as $affected) {
+        foreach ($this->advisoryList($record['affected'] ?? [], $partial) as $affected) {
+            if (! is_array($affected)) {
+                $partial = true;
+
+                continue;
+            }
             if (($affected['package']['ecosystem'] ?? null) !== 'npm' || ($affected['package']['name'] ?? null) !== $package['name']) {
                 continue;
             }
-            foreach ($affected['ranges'] ?? [] as $range) {
+            foreach ($this->advisoryList($affected['ranges'] ?? [], $partial) as $range) {
+                if (! is_array($range)) {
+                    $partial = true;
+
+                    continue;
+                }
                 if (($range['type'] ?? null) !== 'SEMVER') {
                     continue;
                 }
-                foreach ($range['events'] ?? [] as $event) {
+                foreach ($this->advisoryList($range['events'] ?? [], $partial) as $event) {
+                    if (! is_array($event)) {
+                        $partial = true;
+
+                        continue;
+                    }
                     $fixed = $event['fixed'] ?? null;
                     if ($this->isRelease($fixed) && version_compare($fixed, $package['version'], '>')) {
                         $versions[] = $fixed;
@@ -288,6 +321,18 @@ class DependencyAdvisories
         }
 
         return array_slice(array_values(array_unique($versions)), 0, 5);
+    }
+
+    /** @return list<mixed> */
+    private function advisoryList(mixed $items, bool &$partial): array
+    {
+        if (is_array($items) && array_is_list($items)) {
+            return $items;
+        }
+
+        $partial = true;
+
+        return [];
     }
 
     /** @param array{name: string, version: string} $package */

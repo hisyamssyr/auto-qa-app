@@ -6,65 +6,100 @@
     <aside class="sidebar" aria-label="{{ __('ui.workspace_navigation') }}">
         <a href="{{ route('dashboard') }}" class="brand">{{ __('ui.app_name') }}</a>
 
-        <details class="project-switcher" x-data x-on:click.outside="$el.removeAttribute('open')" x-on:keydown.escape="$el.removeAttribute('open'); $el.querySelector('summary').focus()">
-            @php
-                $creatingProject = $panel === 'projects' && $showingProjectForm && ! $editingProjectId;
-            @endphp
-            <summary aria-label="{{ __('workspace.switch_project') }}">
+        @php
+            $creatingProject = $panel === 'projects' && $showingProjectForm && ! $editingProjectId;
+            $account = auth()->user();
+        @endphp
+
+        <details class="project-switcher" x-data
+            x-on:click.outside="$el.open = false"
+            x-on:focusout="if ($event.relatedTarget && !$el.contains($event.relatedTarget)) $el.open = false"
+            x-on:keydown.escape="if ($el.open) { $event.stopPropagation(); $el.open = false; $refs.projectsTrigger.focus() }">
+            <summary x-ref="projectsTrigger" aria-controls="projects-menu">
                 <x-icon :name="$project && ! $creatingProject ? 'folder' : 'add'" />
-                <span>{{ $project && ! $creatingProject ? $project->name : __('ui.new_project') }}</span>
+                <span class="project-switcher-label">
+                    <span>{{ __('ui.projects') }}</span>
+                    <strong>{{ $project && ! $creatingProject ? $project->name : __('ui.new_project') }}</strong>
+                </span>
             </summary>
-            <div class="project-switcher-menu">
-                @foreach ($projects as $item)
-                    <button type="button" wire:key="switch-project-{{ $item->id }}" wire:click="switchProject({{ $item->id }})" x-on:click="$el.closest('details').removeAttribute('open')" @if ($selectedProjectId === $item->id && ! $creatingProject) aria-current="true" @endif>
-                        <x-icon name="folder" />
-                        <span>{{ $item->name }}</span>
+            <div class="sidebar-menu-panel project-switcher-menu" id="projects-menu">
+                @if ($projects->isNotEmpty())
+                    <div class="project-switcher-list">
+                        @foreach ($projects as $item)
+                            <button class="sidebar-menu-item" type="button" wire:key="switch-project-{{ $item->id }}" wire:click="switchProject({{ $item->id }})"
+                                x-on:click="$el.closest('details').open = false; $refs.projectsTrigger.focus()"
+                                @if ($selectedProjectId === $item->id && ! $creatingProject) aria-current="true" @endif>
+                                <x-icon name="folder" />
+                                <span>{{ $item->name }}</span>
+                            </button>
+                        @endforeach
+                    </div>
+                @endif
+                <div class="project-switcher-actions">
+                    <button class="sidebar-menu-item" type="button" wire:click="newProject" x-on:click="$el.closest('details').open = false; $refs.projectsTrigger.focus()">
+                        <x-icon name="add" />
+                        {{ __('ui.new_project') }}
                     </button>
-                @endforeach
-                <button type="button" wire:click="newProject" x-on:click="$el.closest('details').removeAttribute('open')">
-                    <x-icon name="add" />
-                    <span>{{ __('ui.new_project') }}</span>
-                </button>
+                    @if ($projects->isNotEmpty())
+                        <button class="sidebar-menu-item" type="button" wire:click="manageProjects" x-on:click="$el.closest('details').open = false; $refs.projectsTrigger.focus()" @if ($panel === 'projects' && ! $showingProjectForm) aria-current="page" @endif>
+                            <x-icon name="settings" />
+                            {{ __('ui.manage_projects') }}
+                        </button>
+                    @endif
+                </div>
             </div>
         </details>
 
         <nav class="main-nav" aria-label="{{ __('ui.main_navigation') }}">
-            @foreach (['projects' => 'folder', 'workspace' => 'dashboard', 'rules' => 'assignment', 'files' => 'description', 'changes' => 'code', 'git' => 'commit', 'pull-requests' => 'merge', 'settings' => 'settings'] as $destination => $icon)
+            @foreach (['workspace' => 'dashboard', 'rules' => 'assignment', 'files' => 'description', 'changes' => 'code', 'git' => 'commit', 'pull-requests' => 'merge'] as $destination => $icon)
                 <button type="button" wire:key="workspace-nav-{{ $destination }}" wire:click="setPanel('{{ $destination }}')" class="nav-item {{ $panel === $destination ? 'is-active' : '' }}" @if ($panel === $destination) aria-current="page" @endif>
                     <x-icon :name="$icon" />
-                    {{ in_array($destination, ['projects', 'rules'], true) ? __('dashboard-panels.nav.'.$destination) : __('workspace.nav.'.$destination) }}
+                    {{ $destination === 'rules' ? __('dashboard-panels.nav.rules') : __('workspace.nav.'.$destination) }}
                 </button>
             @endforeach
-            <a href="{{ route('docs.github-app') }}" class="nav-item">
-                <x-icon name="assignment" />
-                {{ __('ui.help') }}
-            </a>
         </nav>
 
-        <div class="sidebar-bottom">
-            <div class="operator">
-                <div>
-                    <strong>{{ auth()->user()->name }}</strong>
-                    <span>{{ __('ui.workspace_operator') }}</span>
-                </div>
-                <form action="{{ route('logout') }}" method="POST">
-                    @csrf
-                    <button class="logout-button" aria-label="{{ __('ui.sign_out') }}" title="{{ __('ui.sign_out') }}">
-                        <x-icon name="logout" />
-                    </button>
-                </form>
+        <div class="sidebar-account" x-data>
+            <div class="account-avatar" aria-hidden="true">
+                <span>{{ $account->initials() }}</span>
+                @if ($account->profile_photo_path)
+                    <img src="{{ route('settings.profile-photo.show') }}" alt="" width="36" height="36"
+                        x-init="if ($el.complete && !$el.naturalWidth) $el.hidden = true" x-on:error="$el.hidden = true">
+                @endif
             </div>
+            <div class="account-identity">
+                <strong title="{{ $account->name }}">{{ $account->name }}</strong>
+                <span title="{{ $account->email }}">{{ $account->email }}</span>
+            </div>
+            <details class="account-menu"
+                x-on:click.outside="$el.open = false"
+                x-on:focusout="if ($event.relatedTarget && !$el.contains($event.relatedTarget)) $el.open = false"
+                x-on:keydown.escape="if ($el.open) { $event.stopPropagation(); $el.open = false; $refs.accountTrigger.focus() }">
+                <summary x-ref="accountTrigger" aria-label="{{ __('ui.account_menu') }}" title="{{ __('ui.account_menu') }}" aria-controls="account-menu-panel">
+                    <x-icon name="more-vert" />
+                </summary>
+                <div class="sidebar-menu-panel account-menu-panel" id="account-menu-panel">
+                    <button class="sidebar-menu-item" type="button" wire:click="setPanel('settings')" x-on:click="$el.closest('details').open = false; $refs.accountTrigger.focus()" @if ($panel === 'settings') aria-current="page" @endif>
+                        <x-icon name="settings" />
+                        {{ __('ui.settings') }}
+                    </button>
+                    <a class="sidebar-menu-item" href="{{ route('docs.github-app') }}">
+                        <x-icon name="assignment" />
+                        {{ __('ui.help') }}
+                    </a>
+                    <form action="{{ route('logout') }}" method="POST">
+                        @csrf
+                        <button class="sidebar-menu-item" type="submit">
+                            <x-icon name="logout" />
+                            {{ __('ui.sign_out') }}
+                        </button>
+                    </form>
+                </div>
+            </details>
         </div>
     </aside>
 
-    <main id="main" class="main-content">
-        <header class="topbar">
-            <div class="breadcrumb">
-                {{ __('ui.workspace') }} <span aria-hidden="true">/</span>
-                <strong>{{ in_array($panel, ['projects', 'rules'], true) ? __('dashboard-panels.nav.'.$panel) : __('workspace.nav.'.$panel) }}</strong>
-            </div>
-        </header>
-
+    <main id="main" class="main-content" tabindex="-1">
         <div class="page-body">
             @if ($notice)
                 <div class="notice notice-success" role="status">{{ $notice }}</div>
@@ -81,6 +116,8 @@
                 @if (session('preferences_saved'))
                     <div class="notice notice-success" role="status">{{ __('preferences.saved') }}</div>
                 @endif
+
+                @include('partials.profile-photo-settings')
 
                 <section class="card preferences-card" aria-labelledby="preferences-heading">
                     <div class="section-heading">

@@ -159,6 +159,50 @@ class RepositoryReviewTest extends TestCase
         $this->assertSame([], $result['findings']);
     }
 
+    public function test_malformed_advisory_fields_leave_the_review_partial_and_preserve_valid_findings(): void
+    {
+        $project = $this->approvedProject();
+        $github = $this->mock(GitHubAppClient::class);
+        $github->shouldReceive('repositoryTree')->once()->with(self::REPOSITORY, self::SHA)->andReturn([]);
+        $github->shouldReceive('readReviewLockfiles')->once()->with(self::REPOSITORY, self::SHA)->andReturn([
+            'composer.lock' => json_encode(['packages' => [
+                ['name' => 'vendor/bad-record', 'version' => '1.0.0'],
+                ['name' => 'vendor/test-library', 'version' => '1.2.0'],
+            ]], JSON_THROW_ON_ERROR),
+            'package-lock.json' => json_encode(['packages' => [
+                'node_modules/bad-record' => ['version' => '1.0.0', 'resolved' => 'https://registry.npmjs.org/bad-record/-/bad-record-1.0.0.tgz'],
+                'node_modules/public-library' => ['version' => '2.1.0', 'resolved' => 'https://registry.npmjs.org/public-library/-/public-library-2.1.0.tgz'],
+            ]], JSON_THROW_ON_ERROR),
+        ]);
+        Http::fake([
+            'https://packagist.org/api/security-advisories/?updatedSince=1' => Http::response(['advisories' => [
+                'vendor/bad-record' => 'invalid advisory list',
+                'vendor/test-library' => [['advisoryId' => 'PKSA-abcd-1234-5678', 'affectedVersions' => '<1.4.0']],
+            ]]),
+            'https://api.osv.dev/v1/querybatch' => Http::response(['results' => [
+                ['vulns' => 'invalid vulnerability list'],
+                ['vulns' => [['id' => 'GHSA-acde-1234-aaaa']]],
+            ]]),
+            'https://api.osv.dev/v1/vulns/GHSA-acde-1234-aaaa' => Http::response([
+                'id' => 'GHSA-acde-1234-aaaa',
+                'affected' => [[
+                    'package' => ['ecosystem' => 'npm', 'name' => 'public-library'],
+                    'ranges' => [
+                        ['type' => 'SEMVER', 'events' => 'invalid event list'],
+                        ['type' => 'SEMVER', 'events' => [['fixed' => '2.2.0']]],
+                    ],
+                ]],
+            ]),
+        ]);
+
+        $result = app(RepositoryReview::class)->review($project, self::SHA);
+
+        $this->assertSame('partial', $result['coverage']['advisory_status']);
+        $this->assertSame(['PKSA-abcd-1234-5678 affects vendor/test-library', 'GHSA-acde-1234-aaaa affects public-library'], array_column($result['findings'], 'title'));
+        $this->assertSame(['2.2.0'], $result['findings'][1]['evidence']['fixed_versions']);
+        Http::assertSentCount(3);
+    }
+
     public function test_database_sector_reviews_migrations_and_query_call_sites_without_reading_lockfiles(): void
     {
         $project = $this->approvedProject();
