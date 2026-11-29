@@ -740,6 +740,104 @@ class GitHubAppClientTest extends TestCase
         Http::assertSent(fn (Request $request) => str_contains($request->url(), '/git/trees/main?recursive=1'));
     }
 
+    public function test_workspace_index_contains_only_safe_files_and_directories_from_the_recursive_tree(): void
+    {
+        $this->fakeApi(['GET /repos/student/demo/git/trees/main' => ['sha' => self::TREE, 'truncated' => false, 'tree' => [
+            ['path' => 'app', 'mode' => '040000', 'type' => 'tree', 'sha' => self::NEW_TREE],
+            ['path' => 'app/Index.php', 'mode' => '100644', 'type' => 'blob', 'sha' => self::BLOB, 'size' => 13],
+            ['path' => '.env', 'mode' => '100644', 'type' => 'blob', 'sha' => self::BLOB, 'size' => 43],
+            ['path' => 'app/linked.php', 'mode' => '120000', 'type' => 'blob', 'sha' => self::BLOB, 'size' => 7],
+            ['path' => 'external', 'mode' => '160000', 'type' => 'commit', 'sha' => self::COMMIT],
+        ]]]);
+
+        $result = (new GitHubAppClient)->workspaceIndex(self::REPOSITORY, 'main', 10000000);
+
+        $this->assertSame(['entries' => [
+            ['path' => 'app', 'type' => 'dir', 'sha' => self::NEW_TREE, 'size' => null],
+            ['path' => 'app/Index.php', 'type' => 'file', 'sha' => self::BLOB, 'size' => 13],
+        ], 'sha' => self::TREE], $result);
+        Http::assertSent(fn (Request $request): bool => str_contains($request->url(), '/git/trees/main?recursive=1'));
+    }
+
+    #[DataProvider('workspaceIndexFallbacks')]
+    public function test_workspace_index_uses_live_fallback_when_the_tree_cannot_fit_or_be_verified(bool $truncated, array $entry): void
+    {
+        $this->fakeApi(['GET /repos/student/demo/git/trees/main' => ['sha' => self::TREE, 'truncated' => $truncated, 'tree' => [$entry]]]);
+
+        $result = (new GitHubAppClient)->workspaceIndex(self::REPOSITORY, 'main', 10000000);
+
+        $this->assertNull($result);
+    }
+
+    public static function workspaceIndexFallbacks(): array
+    {
+        $blob = ['path' => 'index.php', 'mode' => '100644', 'type' => 'blob', 'sha' => self::BLOB, 'size' => 13];
+
+        return [
+            'truncated recursive tree' => [true, $blob],
+            'protected file still counts towards the repository limit' => [false, [...$blob, 'path' => '.env', 'size' => 10000000]],
+            'blob size omitted from the provider response' => [false, [...$blob, 'size' => null]],
+            'file without a matching parent directory' => [false, [...$blob, 'path' => 'unverified/index.php']],
+        ];
+    }
+
+    public function test_workspace_index_rejects_an_oversized_response_before_indexing_its_contents(): void
+    {
+        $this->fakeApi(['GET /repos/student/demo/git/trees/main' => ['sha' => self::TREE, 'truncated' => false, 'tree' => [],
+            'padding' => str_repeat('a', 2097152),
+        ]]);
+
+        $result = (new GitHubAppClient)->workspaceIndex(self::REPOSITORY, 'main', 10000000);
+
+        $this->assertNull($result);
+    }
+
+    public function test_indexed_workspace_search_matches_live_ranking_without_requesting_github(): void
+    {
+        $result = GitHubAppClient::searchIndexedWorkspace([
+            ['path' => 'Form', 'type' => 'dir'],
+            ['path' => 'Form/Controller.php', 'type' => 'file'],
+            ['path' => 'app/Form.php', 'type' => 'file'],
+            ['path' => 'app/User.php', 'type' => 'file'],
+        ], 'form');
+
+        $this->assertSame(['items' => [['path' => 'app/Form.php', 'name' => 'Form.php'],
+            ['path' => 'Form/Controller.php', 'name' => 'Controller.php']], 'truncated' => false], $result);
+    }
+
+    public function test_workspace_permissions_include_githubs_reported_repository_size_in_bytes(): void
+    {
+        $this->fakeApi(['GET /repos/student/demo' => ['default_branch' => 'main', 'size' => 250]]);
+
+        $permissions = (new GitHubAppClient)->workspacePermissions(self::REPOSITORY);
+
+        $this->assertSame(256000, $permissions['size_bytes']);
+    }
+
+    public function test_indexed_file_reads_the_scoped_blob_without_reloading_the_directory_tree(): void
+    {
+        $this->fakeApi($this->workspaceFileFixtures());
+
+        $file = (new GitHubAppClient)->readWorkspaceIndexedFile(self::REPOSITORY, 'main', 'app/Form Sample.php', self::BLOB, 13);
+
+        $this->assertSame(['path' => 'app/Form Sample.php', 'content' => '<?php echo 1;', 'sha' => self::BLOB, 'editable' => true], $file);
+        Http::assertSent(fn (Request $request): bool => str_ends_with($request->url(), '/git/blobs/'.self::BLOB));
+        Http::assertNotSent(fn (Request $request): bool => str_contains($request->url(), '/git/trees/'));
+    }
+
+    public function test_indexed_file_cannot_use_a_blob_sha_to_read_a_protected_path(): void
+    {
+        $this->fakeApi($this->workspaceFileFixtures());
+
+        try {
+            (new GitHubAppClient)->readWorkspaceIndexedFile(self::REPOSITORY, 'main', '.env', self::BLOB, 13);
+            $this->fail('The path is protected by the workspace policy.');
+        } catch (InvalidArgumentException $exception) {
+            $this->assertStringContainsString('invalid or protected', $exception->getMessage());
+            Http::assertNothingSent();
+        }
+    }
+
     private function pullQualityFixture(string $head, ?array $contexts = null): array
     {
         return ['data' => ['repository' => ['pullRequest' => [

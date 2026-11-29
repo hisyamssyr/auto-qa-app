@@ -5,6 +5,7 @@ namespace App\Livewire;
 use App\Models\Project;
 use App\Services\GitHub\GitHubAppClient;
 use App\Services\GitHub\RepositoryUrl;
+use App\Services\GitHub\RepositoryWorkspaceCache;
 use App\Services\RepositoryAccess;
 use App\Services\RepositoryAudit;
 use App\Services\RepositoryDiff;
@@ -150,10 +151,24 @@ class RepositoryWorkspace extends Component
 
     private RepositoryAccess $access;
 
-    public function boot(GitHubAppClient $github, RepositoryAccess $access): void
+    private RepositoryWorkspaceCache $workspaceCache;
+
+    private ?Project $workspaceProject = null;
+
+    private ?array $workspaceGrants = null;
+
+    public function boot(GitHubAppClient $github, RepositoryAccess $access, RepositoryWorkspaceCache $workspaceCache): void
     {
         $this->github = $github;
         $this->access = $access;
+        $this->workspaceCache = $workspaceCache;
+    }
+
+    public function placeholder(array $params): View
+    {
+        $section = $params['section'] ?? 'files';
+
+        return view('livewire.repository-workspace-loading', ['section' => in_array($section, self::SECTIONS, true) ? $section : 'files']);
     }
 
     public function mount(string $section, ?int $projectId = null, ?int $runId = null, ?int $pullNumber = null): void
@@ -166,7 +181,7 @@ class RepositoryWorkspace extends Component
         $this->repositoryFollowsLatestRun = $this->repositoryChangeRunId === null;
 
         if ($this->mountedRepositoryUrl) {
-            $this->loadRepository();
+            $this->loadWorkspace();
 
             if ($this->repositoryError === null && $section === 'pull-requests' && $pullNumber !== null) {
                 $this->openRepositoryPullRequest($pullNumber);
@@ -186,14 +201,23 @@ class RepositoryWorkspace extends Component
 
     public function loadRepository(): void
     {
-        $this->operation(function (string $url): void {
+        $this->loadWorkspace(refresh: true);
+    }
+
+    private function loadWorkspace(bool $refresh = false): void
+    {
+        $this->operation(function (string $url) use ($refresh): void {
+            $project = $this->project();
+            if ($refresh) {
+                $this->workspaceCache->forget($project);
+            }
             if ($this->section === 'changes') {
                 $this->loadRun($url, $this->repositoryFollowsLatestRun ? null : $this->repositoryChangeRunId);
 
                 return;
             }
 
-            $this->repositoryPermissions = $this->github->workspacePermissions($url);
+            $this->repositoryPermissions = $this->workspaceCache->permissions($project, $url);
             if ($this->section === 'pull-requests') {
                 $this->loadPullRequestList($url, 1);
                 if ($this->repositoryPullRequest !== null) {
@@ -211,7 +235,7 @@ class RepositoryWorkspace extends Component
             if ($this->section === 'files') {
                 $this->loadDirectory($url, $this->repositoryDirectory);
                 if ($this->repositoryFile !== null && ! $this->editingRepositoryFile) {
-                    $this->repositoryFile = $this->github->readWorkspaceFile($url, $this->repositoryBranch, $this->repositoryFile['path']);
+                    $this->repositoryFile = $this->workspaceCache->file($project, $url, $this->repositoryBranch, $this->repositoryFile['path']);
                 }
             } else {
                 if ($this->repositoryNewPullBase === '') {
@@ -219,7 +243,7 @@ class RepositoryWorkspace extends Component
                 }
                 $this->loadCommits($url, 1);
             }
-        });
+        }, refreshAccess: $refresh);
     }
 
     public function loadMoreRepositoryBranches(): void
@@ -284,7 +308,7 @@ class RepositoryWorkspace extends Component
 
         if (! $this->editingRepositoryFile && $this->repositoryBranch !== null) {
             $this->operation(function (string $url) use ($path): void {
-                $this->repositoryFile = $this->github->readWorkspaceFile($url, $this->repositoryBranch, $path);
+                $this->repositoryFile = $this->workspaceCache->file($this->project(), $url, $this->repositoryBranch, $path);
             });
         }
     }
@@ -301,7 +325,7 @@ class RepositoryWorkspace extends Component
 
         $this->operation(function (string $url): void {
             $this->repositorySearchResults = null;
-            $this->repositorySearchResults = $this->github->searchWorkspaceFiles($url, $this->repositoryBranch, $this->repositorySearch);
+            $this->repositorySearchResults = $this->workspaceCache->search($this->project(), $url, $this->repositoryBranch, $this->repositorySearch);
         });
     }
 
@@ -546,7 +570,7 @@ class RepositoryWorkspace extends Component
             }
 
             try {
-                $base = $this->github->readWorkspaceFile($url, $run->base_sha, $path);
+                $base = $this->workspaceCache->file($this->project(), $url, $run->base_sha, $path);
                 $patch = $diff->between($base['content'], $proposed);
                 if ($patch !== null) {
                     $this->repositoryChanges[$index] = [...$this->repositoryChanges[$index], ...$patch, 'content' => null];
@@ -559,7 +583,7 @@ class RepositoryWorkspace extends Component
 
     private function loadBranches(string $url, int $page): void
     {
-        $result = $this->github->listBranches($url, $page);
+        $result = $this->workspaceCache->branches($this->project(), $url, $page);
         $this->repositoryBranches = [...($page === 1 ? [] : $this->repositoryBranches), ...$result['items']];
         $this->branchPage = $page;
         $this->repositoryHasMoreBranches = $page < 10 && $result['has_more'];
@@ -567,7 +591,7 @@ class RepositoryWorkspace extends Component
 
     private function loadCommits(string $url, int $page): void
     {
-        $result = $this->github->listWorkspaceCommits($url, $this->repositoryBranch, $page);
+        $result = $this->workspaceCache->commits($this->project(), $url, $this->repositoryBranch, $page);
         $this->repositoryCommits = [...($page === 1 ? [] : $this->repositoryCommits), ...$result['items']];
         $this->commitPage = $page;
         $this->repositoryHasMoreCommits = $page < 10 && $result['has_more'];
@@ -575,7 +599,7 @@ class RepositoryWorkspace extends Component
 
     private function loadDirectory(string $url, string $path): void
     {
-        $result = $this->github->workspaceTree($url, $this->repositoryBranch, $path);
+        $result = $this->workspaceCache->tree($this->project(), $url, $this->repositoryBranch, $path);
         $this->repositoryDirectory = $path;
         $this->repositoryTree = $result['entries'];
         $this->repositoryTreeTruncated = $result['truncated'];
@@ -635,7 +659,11 @@ class RepositoryWorkspace extends Component
         $project = $this->project();
         abort_unless($project?->repository_url === $this->mountedRepositoryUrl, 409, __('repository-actions.project_changed'));
 
-        return app(RepositoryAudit::class)->run($project, auth()->user(), $action, $operation, $details);
+        try {
+            return app(RepositoryAudit::class)->run($project, auth()->user(), $action, $operation, $details);
+        } finally {
+            $this->workspaceCache->forget($project, reconsiderSize: false);
+        }
     }
 
     private function loadRun(string $url, ?int $id, bool $onlyChanged = false): void
@@ -674,20 +702,20 @@ class RepositoryWorkspace extends Component
         }
 
         if ($this->repositoryChangePullNumber !== null) {
-            $result = $this->github->listPullRequestFiles($url, $this->repositoryChangePullNumber);
+            $result = $this->workspaceCache->pullFiles($this->project(), $url, $this->repositoryChangePullNumber);
             $this->repositoryChanges = $result['files'];
             $this->repositoryChangesTruncated = $result['truncated'];
         }
     }
 
-    private function operation(callable $operation, bool $write = false): void
+    private function operation(callable $operation, bool $write = false, bool $refreshAccess = false): void
     {
         $this->repositoryError = null;
         $this->repositoryNotice = null;
         $this->repositoryAccessDenied = false;
 
         try {
-            $operation($this->repositoryUrl($write));
+            $operation($this->repositoryUrl($write, $refreshAccess));
         } catch (ModelNotFoundException|HttpExceptionInterface $exception) {
             throw $exception;
         } catch (AuthorizationException|InvalidArgumentException $exception) {
@@ -698,16 +726,17 @@ class RepositoryWorkspace extends Component
         }
     }
 
-    private function repositoryUrl(bool $write = false): string
+    private function repositoryUrl(bool $write = false, bool $refreshAccess = false): string
     {
         $project = $this->project();
         abort_unless($project?->repository_url && auth()->user(), 404);
         abort_unless($project->repository_url === $this->mountedRepositoryUrl, 409, __('repository-actions.project_changed'));
-        try {
-            $this->access->assertAllowed(auth()->user(), $project->repository_url);
-        } catch (AuthorizationException $exception) {
+        if (! $this->grants($project, $refreshAccess)['read']) {
+            if ($refreshAccess) {
+                $this->workspaceCache->forget($project);
+            }
             $this->repositoryAccessDenied = true;
-            throw $exception;
+            throw new AuthorizationException(__('repository-access.denied'));
         }
         if ($write) {
             $this->access->assertCanWrite(auth()->user(), $project->repository_url);
@@ -718,9 +747,19 @@ class RepositoryWorkspace extends Component
 
     private function project(): ?Project
     {
-        return $this->projectId === null ? null : Project::query()
+        return $this->projectId === null ? null : ($this->workspaceProject ??= Project::query()
             ->where('user_id', auth()->id())
-            ->findOrFail($this->projectId);
+            ->findOrFail($this->projectId));
+    }
+
+    /** @return array{read: bool, write: bool} */
+    private function grants(Project $project, bool $refresh = false): array
+    {
+        if ($refresh) {
+            $this->workspaceGrants = $this->access->workspaceGrants(auth()->user(), $project->repository_url, refresh: true);
+        }
+
+        return $this->workspaceGrants ??= $this->access->workspaceGrants(auth()->user(), $project->repository_url);
     }
 
     private function canEditFile(): bool
@@ -736,9 +775,9 @@ class RepositoryWorkspace extends Component
     public function render(): View
     {
         $project = $this->project();
-        $user = auth()->user();
-        $hasReadGrant = $user && $project?->repository_url && $this->access->canView($user, $project->repository_url);
-        $hasWriteGrant = $hasReadGrant && $this->access->canWrite($user, $project->repository_url);
+        $grants = $project?->repository_url ? $this->grants($project) : ['read' => false, 'write' => false];
+        $hasReadGrant = $grants['read'];
+        $hasWriteGrant = $grants['write'];
         $canWriteContents = $hasWriteGrant && ($this->repositoryPermissions['can_write_contents'] ?? false);
         $canWritePullRequests = $hasWriteGrant && ($this->repositoryPermissions['can_write_pull_requests'] ?? false);
         $runs = $this->section === 'changes' && $hasReadGrant

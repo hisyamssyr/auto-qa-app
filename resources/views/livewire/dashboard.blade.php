@@ -204,6 +204,7 @@
                 </section>
             @elseif (in_array($panel, $repositorySections, true))
                 <livewire:repository-workspace
+                    :defer="filled($project?->repository_url)"
                     :section="$panel"
                     :project-id="$project?->id"
                     :run-id="$repositoryRunId"

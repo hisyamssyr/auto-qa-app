@@ -11,6 +11,7 @@ return [
     'permissions_guide' => 'Izin GitHub App',
     'load' => 'Muat repositori',
     'loading' => 'Memuat repositori…',
+    'loading_file' => 'Membuka berkas…',
     'refresh' => 'Muat ulang',
     'branch' => 'Cabang',
     'root' => 'Direktori utama',

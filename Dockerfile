@@ -40,18 +40,19 @@ COPY --from=dependencies /var/www/html/vendor/laravel/framework/src/Illuminate/P
 RUN npm run build
 
 FROM php AS application
-COPY --from=dependencies /var/www/html/ ./
-COPY public ./public
-COPY --from=assets /var/www/html/public/build/ ./public/build/
+COPY --from=dependencies --chmod=u=rwX,go=rX /var/www/html/ ./
+COPY --chmod=u=rwX,go=rX public ./public
+COPY --from=assets --chmod=u=rwX,go=rX /var/www/html/public/build/ ./public/build/
 RUN install -d -o 1000 -g 1000 -m 0750 \
         storage storage/app storage/app/private storage/app/public storage/framework \
         storage/framework/cache storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs \
     && install -d -o 1000 -g 1000 -m 0700 storage/app/private/evidence \
     && chmod 0755 /var/www/html
 USER 1000:1000
+RUN php artisan route:list --no-interaction > /dev/null
 
 FROM nginx:stable-alpine AS edge
-COPY public /var/www/html/public
-COPY --from=assets /var/www/html/public/build/ /var/www/html/public/build/
+COPY --chmod=u=rwX,go=rX public /var/www/html/public
+COPY --from=assets --chmod=u=rwX,go=rX /var/www/html/public/build/ /var/www/html/public/build/
 COPY deploy/nginx /opt/autoqa/nginx
 COPY --chmod=755 deploy/nginx/configure.sh /docker-entrypoint.d/40-autoqa-configure.sh

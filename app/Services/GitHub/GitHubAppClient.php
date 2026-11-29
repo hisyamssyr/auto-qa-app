@@ -7,6 +7,7 @@ use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
 use InvalidArgumentException;
 use OpenSSLAsymmetricKey;
+use OverflowException;
 use RuntimeException;
 use Throwable;
 
@@ -15,6 +16,10 @@ class GitHubAppClient
     private const API = 'https://api.github.com';
 
     private const WORKSPACE_FILE_BYTES = 131072;
+
+    private const WORKSPACE_BLOB_RESPONSE_BYTES = 262144;
+
+    private const WORKSPACE_INDEX_MAX_BYTES = 10000000;
 
     private const WORKSPACE_TREE_ENTRIES = 1000;
 
@@ -144,15 +149,79 @@ class GitHubAppClient
         return ['entries' => $entries, 'truncated' => $tree['truncated'] || count($tree['tree']) > self::WORKSPACE_TREE_ENTRIES];
     }
 
+    /** @return array{entries: list<array{path: string, type: 'file'|'dir', sha: string, size: ?int}>, sha: string}|null */
+    public function workspaceIndex(string $repositoryUrl, string $ref, int $maximumBytes): ?array
+    {
+        $this->assertWorkspaceRef($ref);
+        $maximumBytes = min($maximumBytes, self::WORKSPACE_INDEX_MAX_BYTES);
+        if ($maximumBytes < 1) {
+            return null;
+        }
+
+        [$repo, $access] = $this->workspaceAccess($repositoryUrl);
+        try {
+            $response = $this->request('GET', "$repo/git/trees/".rawurlencode($ref), $access['token'], ['recursive' => '1'],
+                statuses: [200, 409], maximumBytes: self::WORKSPACE_SEARCH_BYTES);
+        } catch (OverflowException) {
+            return null;
+        }
+
+        $rootSha = $response->json('sha');
+        $tree = $response->json('tree');
+        if ($response->status() !== 200 || $response->json('truncated') !== false || ! $this->validSha($rootSha)
+            || ! is_array($tree) || ! array_is_list($tree) || count($tree) > self::WORKSPACE_SEARCH_ENTRIES) {
+            return null;
+        }
+
+        $entries = [];
+        $bytes = 0;
+        foreach ($tree as $entry) {
+            $mode = $entry['mode'] ?? null;
+            $kind = match ($mode) {
+                '040000' => 'tree',
+                '100644', '100755', '120000' => 'blob',
+                '160000' => 'commit',
+                default => null,
+            };
+            $path = $entry['path'] ?? null;
+            $sha = $entry['sha'] ?? null;
+            if ($kind === null || ($entry['type'] ?? null) !== $kind || ! is_string($path) || ! $this->validSha($sha)) {
+                return null;
+            }
+
+            $size = $kind === 'blob' ? ($entry['size'] ?? null) : null;
+            if ($kind === 'blob') {
+                if (! is_int($size) || $size < 0 || $size >= $maximumBytes - $bytes) {
+                    return null;
+                }
+                $bytes += $size;
+            }
+
+            if (in_array($mode, ['120000', '160000'], true) || ! $this->safeWorkspacePath($path)) {
+                continue;
+            }
+            if (isset($entries[$path])) {
+                return null;
+            }
+            $entries[$path] = ['path' => $path, 'type' => $kind === 'tree' ? 'dir' : 'file', 'sha' => strtolower($sha), 'size' => $size];
+        }
+
+        foreach ($entries as $entry) {
+            $parent = dirname($entry['path']);
+            if ($parent !== '.' && ($entries[$parent]['type'] ?? null) !== 'dir') {
+                return null;
+            }
+        }
+
+        return ['entries' => array_values($entries), 'sha' => strtolower($rootSha)];
+    }
+
     /** @return array{items: list<array{path: string, name: string}>, truncated: bool} */
     public function searchWorkspaceFiles(string $repositoryUrl, string $ref, string $query): array
     {
         $this->assertWorkspaceRef($ref);
-        $query = trim($query);
-        if (strlen($query) > 200 || preg_match('/[\x00-\x1F\x7F]/', $query) || ! $this->validWorkspaceText($query)) {
-            throw new InvalidArgumentException('Enter a file or path search up to 200 bytes.');
-        }
-        if (mb_strlen($query, 'UTF-8') < 2) {
+        $query = self::workspaceSearchQuery($query);
+        if ($query === null) {
             return ['items' => [], 'truncated' => false];
         }
 
@@ -164,25 +233,66 @@ class GitHubAppClient
             throw new RuntimeException('GitHub did not return the repository tree for this search.');
         }
 
-        $matches = [];
+        $paths = [];
         foreach (array_slice($entries, 0, self::WORKSPACE_SEARCH_ENTRIES) as $entry) {
             $path = $entry['path'] ?? null;
-            if (in_array($entry['mode'] ?? null, ['100644', '100755'], true) && is_string($path) && $this->safeWorkspacePath($path)
-                && mb_stripos($path, $query, 0, 'UTF-8') !== false) {
+            if (in_array($entry['mode'] ?? null, ['100644', '100755'], true) && is_string($path) && $this->safeWorkspacePath($path)) {
+                $paths[] = $path;
+            }
+        }
+
+        $matches = self::workspaceSearchMatches($paths, $query);
+        $matches['truncated'] = $matches['truncated'] || (bool) $response->json('truncated') || count($entries) > self::WORKSPACE_SEARCH_ENTRIES;
+
+        return $matches;
+    }
+
+    /**
+     * @param  list<array{path: string, type: 'file'|'dir'}>  $entries
+     * @return array{items: list<array{path: string, name: string}>, truncated: bool}
+     */
+    public static function searchIndexedWorkspace(array $entries, string $query): array
+    {
+        $query = self::workspaceSearchQuery($query);
+        if ($query === null) {
+            return ['items' => [], 'truncated' => false];
+        }
+
+        $files = array_filter($entries, static fn (array $entry): bool => $entry['type'] === 'file');
+
+        return self::workspaceSearchMatches(array_column($files, 'path'), $query);
+    }
+
+    private static function workspaceSearchQuery(string $query): ?string
+    {
+        $query = trim($query);
+        if (strlen($query) > 200 || preg_match('/[\x00-\x1F\x7F]/', $query) || preg_match('//u', $query) !== 1) {
+            throw new InvalidArgumentException('Enter a file or path search up to 200 bytes.');
+        }
+
+        return mb_strlen($query, 'UTF-8') < 2 ? null : $query;
+    }
+
+    /**
+     * @param  list<string>  $paths
+     * @return array{items: list<array{path: string, name: string}>, truncated: bool}
+     */
+    private static function workspaceSearchMatches(array $paths, string $query): array
+    {
+        $matches = [];
+        foreach ($paths as $path) {
+            if (mb_stripos($path, $query, 0, 'UTF-8') !== false) {
                 $matches[] = ['path' => $path, 'name' => basename($path)];
             }
         }
-        usort($matches, function (array $first, array $second) use ($query): int {
+        usort($matches, static function (array $first, array $second) use ($query): int {
             $firstNameMatch = mb_stripos($first['name'], $query, 0, 'UTF-8') !== false;
             $secondNameMatch = mb_stripos($second['name'], $query, 0, 'UTF-8') !== false;
 
             return $secondNameMatch <=> $firstNameMatch ?: strnatcasecmp($first['path'], $second['path']);
         });
 
-        return [
-            'items' => array_slice($matches, 0, self::WORKSPACE_SEARCH_RESULTS),
-            'truncated' => (bool) $response->json('truncated') || count($entries) > self::WORKSPACE_SEARCH_ENTRIES || count($matches) > self::WORKSPACE_SEARCH_RESULTS,
-        ];
+        return ['items' => array_slice($matches, 0, self::WORKSPACE_SEARCH_RESULTS), 'truncated' => count($matches) > self::WORKSPACE_SEARCH_RESULTS];
     }
 
     /** @return array{path: string, content: string, sha: string, editable: bool} */
@@ -193,10 +303,36 @@ class GitHubAppClient
         [$repo, $access] = $this->workspaceAccess($repositoryUrl);
         $entry = $this->workspaceFileEntry($repo, $ref, $path, $access['token']);
 
+        return $this->workspaceFile($repo, $access, $path, $entry['sha']);
+    }
+
+    /**
+     * @return array{path: string, content: string, sha: string, editable: bool}
+     */
+    public function readWorkspaceIndexedFile(string $repositoryUrl, string $ref, string $path, string $sha, int $size): array
+    {
+        $this->assertWorkspaceRef($ref);
+        $this->assertWorkspacePath($path);
+        $this->assertSha($sha);
+        if ($size < 0 || $size > self::WORKSPACE_FILE_BYTES) {
+            throw new InvalidArgumentException('The workspace can display text files up to 128 KB.');
+        }
+
+        [$repo, $access] = $this->workspaceAccess($repositoryUrl);
+
+        return $this->workspaceFile($repo, $access, $path, $sha);
+    }
+
+    /**
+     * @param  array{token: string, permissions: array}  $access
+     * @return array{path: string, content: string, sha: string, editable: bool}
+     */
+    private function workspaceFile(string $repo, array $access, string $path, string $sha): array
+    {
         return [
             'path' => $path,
-            'content' => $this->workspaceBlob($repo, $entry['sha'], $access['token']),
-            'sha' => $entry['sha'],
+            'content' => $this->workspaceBlob($repo, $sha, $access['token']),
+            'sha' => $sha,
             'editable' => ($access['permissions']['contents'] ?? null) === 'write',
         ];
     }
@@ -293,17 +429,19 @@ class GitHubAppClient
         return ['items' => $commits, 'has_more' => $this->hasNextPage($response)];
     }
 
-    /** @return array{default_branch: string, can_write_contents: bool, can_write_pull_requests: bool} */
+    /** @return array{default_branch: string, can_write_contents: bool, can_write_pull_requests: bool, size_bytes: ?int} */
     public function workspacePermissions(string $repositoryUrl): array
     {
         [$repo, $access] = $this->workspaceAccess($repositoryUrl);
         $data = $this->request('GET', $repo, $access['token'])->json();
         $writable = ! ($data['archived'] ?? false) && ! ($data['disabled'] ?? false);
+        $size = $data['size'] ?? null;
 
         return [
             'default_branch' => $this->workspaceString($data['default_branch'] ?? null, 255),
             'can_write_contents' => $writable && ($access['permissions']['contents'] ?? null) === 'write',
             'can_write_pull_requests' => $writable && ($access['permissions']['pull_requests'] ?? null) === 'write',
+            'size_bytes' => is_int($size) && $size >= 0 && $size <= intdiv(PHP_INT_MAX, 1024) ? $size * 1024 : null,
         ];
     }
 
@@ -919,7 +1057,11 @@ class GitHubAppClient
 
     private function workspaceBlob(string $repo, string $sha, string $token): string
     {
-        $data = $this->request('GET', "$repo/git/blobs/$sha", $token)->json();
+        try {
+            $data = $this->request('GET', "$repo/git/blobs/$sha", $token, maximumBytes: self::WORKSPACE_BLOB_RESPONSE_BYTES)->json();
+        } catch (OverflowException) {
+            throw new InvalidArgumentException('The workspace can display text files up to 128 KB.');
+        }
         $content = ($data['encoding'] ?? null) === 'base64' && is_string($data['content'] ?? null)
             ? base64_decode(str_replace(["\n", "\r"], '', $data['content']), true)
             : false;
@@ -1407,7 +1549,7 @@ class GitHubAppClient
             if ($maximumBytes !== null) {
                 $request->withOptions(['progress' => static function ($total, $downloaded) use ($maximumBytes): void {
                     if ($total > $maximumBytes || $downloaded > $maximumBytes) {
-                        throw new RuntimeException('This repository exceeds the file search size limit. Use the folder explorer to browse it.');
+                        throw new OverflowException('This repository exceeds the file search size limit. Use the folder explorer to browse it.');
                     }
                 }]);
             }
@@ -1417,7 +1559,7 @@ class GitHubAppClient
         }
 
         if ($maximumBytes !== null && strlen($response->body()) > $maximumBytes) {
-            throw new RuntimeException('This repository exceeds the file search size limit. Use the folder explorer to browse it.');
+            throw new OverflowException('This repository exceeds the file search size limit. Use the folder explorer to browse it.');
         }
 
         if (! in_array($response->status(), $statuses, true)) {

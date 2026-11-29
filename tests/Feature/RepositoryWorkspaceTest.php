@@ -31,6 +31,7 @@ class RepositoryWorkspaceTest extends TestCase
         parent::setUp();
         $this->withoutVite();
         Http::preventStrayRequests();
+        config(['cache.stores.file' => ['driver' => 'array']]);
     }
 
     public function test_operator_can_browse_create_a_branch_and_commit_text_without_losing_whitespace(): void
@@ -183,9 +184,68 @@ class RepositoryWorkspaceTest extends TestCase
         $this->actingAs($project->user)->get(route('dashboard', ['panel' => 'pull-requests', 'project' => $project->id, 'pull' => 42]))
             ->assertOk()
             ->assertSee('Workspace integration')
-            ->assertSee('Form review')
-            ->assertSee('Updated line')
+            ->assertSeeHtml('wire:key="repository-pull-requests-'.$project->id.'--42"')
             ->assertDontSeeHtml('<iframe');
+
+        Livewire::test(RepositoryWorkspace::class, ['section' => 'pull-requests', 'projectId' => $project->id, 'pullNumber' => 42])
+            ->assertSee('Form review')
+            ->assertSee('Updated line');
+    }
+
+    public function test_dashboard_opens_the_repository_tab_before_contacting_github(): void
+    {
+        $project = $this->projectWithGrant();
+        $this->mock(GitHubAppClient::class)->shouldNotReceive('workspacePermissions');
+
+        $this->actingAs($project->user)->get(route('dashboard', ['panel' => 'files', 'project' => $project->id]))
+            ->assertOk()
+            ->assertSee(__('repository-workspace.loading'))
+            ->assertSeeHtml('aria-busy="true"');
+        Http::assertNothingSent();
+    }
+
+    public function test_small_repository_workspace_reuses_browsed_files_history_and_changes_on_return(): void
+    {
+        $project = $this->projectWithGrant();
+        $github = $this->mock(GitHubAppClient::class);
+        $github->shouldReceive('workspacePermissions')->once()->with(self::REPOSITORY)->andReturn([
+            'default_branch' => 'main', 'can_write_contents' => true, 'can_write_pull_requests' => true, 'size_bytes' => 4000,
+        ]);
+        $github->shouldReceive('workspaceIndex')->once()->with(self::REPOSITORY, 'main', 10_000_000)->andReturn([
+            'sha' => self::BASE,
+            'entries' => [
+                ['path' => 'app', 'sha' => self::HEAD, 'type' => 'dir', 'size' => null],
+                ['path' => 'app/Form.php', 'sha' => self::BLOB, 'type' => 'file', 'size' => 23],
+            ],
+        ]);
+        $github->shouldReceive('listBranches')->once()->with(self::REPOSITORY, 1)->andReturn([
+            'items' => [['name' => 'main', 'sha' => self::BASE, 'protected' => true]], 'has_more' => false,
+        ]);
+        $github->shouldReceive('readWorkspaceIndexedFile')->once()->with(self::REPOSITORY, 'main', 'app/Form.php', self::BLOB, 23)->andReturn([
+            'path' => 'app/Form.php', 'sha' => self::BLOB, 'content' => '<?php /* Cached file */', 'editable' => true,
+        ]);
+        $github->shouldReceive('listWorkspaceCommits')->once()->with(self::REPOSITORY, 'main', 1)->andReturn([
+            'items' => [['sha' => self::HEAD, 'html_url' => 'https://github.com/example/workspace/commit/'.self::HEAD,
+                'message' => 'Check registration', 'author' => 'Operator', 'authored_at' => '2026-10-12T12:00:00Z']], 'has_more' => false,
+        ]);
+        $github->shouldReceive('listPullRequestFiles')->once()->with(self::REPOSITORY, 42)->andReturn([
+            'files' => [['path' => 'app/Form.php', 'status' => 'modified', 'additions' => 1, 'deletions' => 1, 'patch' => null]], 'truncated' => false,
+        ]);
+        $run = QaRun::factory()->for($project)->create(['pr_url' => self::REPOSITORY.'/pull/42']);
+
+        Livewire::actingAs($project->user)->test(RepositoryWorkspace::class, ['section' => 'files', 'projectId' => $project->id])
+            ->assertSet('repositoryBranch', 'main')
+            ->call('openRepositoryDirectory', 'app')
+            ->assertSee('Form.php')
+            ->call('openRepositoryFile', 'app/Form.php')
+            ->assertSee('Cached file')
+            ->call('openRepositoryFile', 'app/Form.php')
+            ->assertSet('repositoryFile.sha', self::BLOB);
+
+        foreach (range(1, 2) as $visit) {
+            Livewire::test(RepositoryWorkspace::class, ['section' => 'git', 'projectId' => $project->id])->assertSee('Check registration');
+            Livewire::test(RepositoryWorkspace::class, ['section' => 'changes', 'projectId' => $project->id, 'runId' => $run->id])->assertSee('Form.php');
+        }
     }
 
     public function test_filename_search_uses_the_selected_branch_and_opens_authorized_results(): void

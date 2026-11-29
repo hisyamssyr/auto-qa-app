@@ -88,6 +88,7 @@
     </section>
 
     <section class="repo-card repo-editor-card" aria-label="{{ __('repository-workspace.source_code') }}">
+        <p class="repo-list-note" wire:loading.delay.shorter wire:target="openRepositoryFile" role="status">{{ __('repository-workspace.loading_file') }}</p>
         @if ($repositoryFile)
             <div class="repo-card-header repo-editor-header">
                 <div class="repo-file-heading">

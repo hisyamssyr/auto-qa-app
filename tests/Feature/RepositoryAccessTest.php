@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\User;
+use App\Services\GitHub\GitHubAccount;
 use App\Services\RepositoryAccess;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
@@ -128,5 +129,42 @@ class RepositoryAccessTest extends TestCase
         $this->expectExceptionMessage('Akun Auto QA Anda belum memiliki akses ke repositori ini.');
 
         app(RepositoryAccess::class)->assertAllowed($user, 'https://github.com/example/private-repository');
+    }
+
+    public function test_workspace_grants_reuse_reads_but_check_writes_live_and_stop_after_disconnect(): void
+    {
+        $url = 'https://github.com/example/private-repository';
+        config(['github.client_id' => 'test-app', 'github.client_secret' => 'test-secret', 'repository-access.write_grants' => []]);
+        $user = User::factory()->create();
+        $user->forceFill(['github_id' => 123, 'github_credentials' => ['token' => 'synthetic']])->save();
+        $this->mock(GitHubAccount::class)->shouldReceive('repositoryPermissions')->twice()->with($user, $url)->andReturn(
+            ['read' => true, 'write' => true],
+            ['read' => true, 'write' => false],
+        );
+        $access = app(RepositoryAccess::class);
+
+        $this->assertSame(['read' => true, 'write' => true], $access->workspaceGrants($user, $url));
+        $this->assertSame(['read' => true, 'write' => true], $access->workspaceGrants($user, $url.'.git'));
+        $this->assertFalse($access->canWrite($user, $url));
+
+        $user->forceFill(['github_id' => null, 'github_credentials' => null])->save();
+        $this->assertSame(['read' => false, 'write' => false], $access->workspaceGrants($user, $url));
+    }
+
+    public function test_workspace_stops_reusing_a_github_grant_after_its_short_check_window(): void
+    {
+        $url = 'https://github.com/example/private-repository';
+        config(['github.client_id' => 'test-app', 'github.client_secret' => 'test-secret', 'repository-access.write_grants' => []]);
+        $user = User::factory()->create();
+        $user->forceFill(['github_id' => 123, 'github_credentials' => ['token' => 'synthetic']])->save();
+        $this->mock(GitHubAccount::class)->shouldReceive('repositoryPermissions')->twice()->with($user, $url)->andReturn(
+            ['read' => true, 'write' => false],
+            ['read' => false, 'write' => false],
+        );
+        $access = app(RepositoryAccess::class);
+
+        $this->assertTrue($access->workspaceGrants($user, $url)['read']);
+        $this->travel(46)->seconds();
+        $this->assertFalse($access->workspaceGrants($user, $url)['read']);
     }
 }

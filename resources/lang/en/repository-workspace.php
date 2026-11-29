@@ -11,6 +11,7 @@ return [
     'permissions_guide' => 'GitHub App permissions',
     'load' => 'Load repository',
     'loading' => 'Loading repository…',
+    'loading_file' => 'Opening file…',
     'refresh' => 'Refresh',
     'branch' => 'Branch',
     'root' => 'Root',
